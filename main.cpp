@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <limits>
 
 static int constexpr kDefaultNumberOfAttempts = 3;
 static int constexpr kDefaultWaitIntervalMillis = 200;

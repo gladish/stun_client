@@ -25,6 +25,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -99,7 +101,7 @@ namespace details {
   inline void random_fill(iterator begin, iterator end) {
     std::random_device rdev;
     std::default_random_engine random_engine(rdev());
-    std::uniform_int_distribution<uint8_t> uniform_dist(0, std::numeric_limits<uint8_t>::max());
+    std::uniform_int_distribution<unsigned int> uniform_dist(0, std::numeric_limits<uint8_t>::max());
     while (begin != end)
       *begin++ = uniform_dist(random_engine);
   }
@@ -116,10 +118,10 @@ namespace details {
     for (auto * addr = address_list; addr != nullptr; addr = addr->ifa_next) {
       if (iface != addr->ifa_name)
         continue;
-      if (family != addr->ifa_addr->sa_family)
+      if (!addr->ifa_addr || family != addr->ifa_addr->sa_family)
         continue;
-      iface_info = * reinterpret_cast<sockaddr_storage *>(addr->ifa_addr);
-      iface_info.ss_family = addr->ifa_addr->sa_family;
+      size_t length = family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+      memcpy(&iface_info, addr->ifa_addr, length);
       found_iface_info = true;
       break;
     }
@@ -305,9 +307,25 @@ void client::create_udp_socket(int inet_family)
 
   verbose("creating udp/%s socket\n", details::family_to_string(inet_family));
 
-  int soc = socket(inet_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  sockaddr_storage local_addr = {};
+  if (!m_local_iface.empty())
+    local_addr = details::get_interface_address(m_local_iface, inet_family);
+
+  int socket_type = SOCK_DGRAM;
+  #ifdef SOCK_CLOEXEC
+  socket_type |= SOCK_CLOEXEC;
+  #endif
+  int soc = socket(inet_family, socket_type, 0);
   if (soc < 0)
     details::throw_error("error creating socket. %s", strerror(errno));
+
+  #ifndef SOCK_CLOEXEC
+  if (fcntl(soc, F_SETFD, FD_CLOEXEC) == -1) {
+    int err = errno;
+    close(soc);
+    details::throw_error("failed to set close-on-exec. %s", strerror(err));
+  }
+  #endif
 
   #ifdef _SUN_USE_MSGHDR
   int optval = 1;
@@ -315,8 +333,6 @@ void client::create_udp_socket(int inet_family)
   #endif
 
   if (!m_local_iface.empty()) {
-    sockaddr_storage local_addr = details::get_interface_address(m_local_iface, inet_family);
-
     verbose("binding to local interface %s/%s\n", m_local_iface.c_str(),
       sockaddr_to_string(local_addr).c_str());
 
@@ -347,7 +363,7 @@ void client::create_udp_socket(int inet_family)
 }
 
 message * client::send_message(sockaddr_storage const & remote_addr, message const & req,
-  std::chrono::milliseconds wait_time, int * local_iface_index)
+  std::chrono::milliseconds wait_time, [[maybe_unused]] int * local_iface_index)
 {
   buffer bytes = req.encode();
 
@@ -373,17 +389,16 @@ message * client::send_message(sockaddr_storage const & remote_addr, message con
   FD_ZERO(&rfds);
   FD_SET(m_fd, &rfds);
 
-  timeval timeout;
-  timeout.tv_usec = 1000 * wait_time.count();
-  timeout.tv_sec = 0;
-
-  constexpr decltype(timeout.tv_sec) kMicrosecondsPerSecond = 1000000;
-  if (timeout.tv_usec > kMicrosecondsPerSecond) {
-    timeout.tv_sec = (timeout.tv_usec / kMicrosecondsPerSecond);
-    timeout.tv_usec -= (timeout.tv_sec * kMicrosecondsPerSecond);
-  }
-  verbose("waiting for response, timeout set to %lus - %luus\n", timeout.tv_sec, timeout.tv_usec);
+  auto seconds = std::chrono::duration_cast<std::chrono::seconds>(wait_time);
+  auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(wait_time - seconds);
+  timeval timeout = {};
+  timeout.tv_sec = seconds.count();
+  timeout.tv_usec = microseconds.count();
+  verbose("waiting for response, timeout set to %llds - %lldus\n",
+    static_cast<long long>(timeout.tv_sec), static_cast<long long>(timeout.tv_usec));
   int ret = select(m_fd + 1, &rfds, nullptr, nullptr, &timeout);
+  if (ret < 0)
+    details::throw_error("failed to wait for response. %s", strerror(errno));
   if (ret == 0) {
     STUN_TRACE("select timeout out\n");
     return nullptr;
@@ -519,7 +534,8 @@ std::unique_ptr<message> client::send_binding_request(server const & srv,
 std::unique_ptr<message> client::send_binding_request(sockaddr_storage const & addr, 
   std::chrono::milliseconds wait_time)
 {
-  this->verbose("sending binding request with wait time:%ld ms\n", wait_time.count());
+  this->verbose("sending binding request with wait time:%lld ms\n",
+    static_cast<long long>(wait_time.count()));
   this->create_udp_socket(addr.ss_family);
   std::unique_ptr<message> binding_request(message_factory::create_binding_request());
   std::unique_ptr<message> binding_response(this->send_message(addr, *binding_request, wait_time));
